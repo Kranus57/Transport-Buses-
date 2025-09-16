@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html>
+<head>
+  
+  <title>Driver - Bus Tracker</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+
+  <!-- External CSS -->
+  <link rel="stylesheet" href="driver.css">
+
+  <!-- Leaflet Map CSS & JS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+</head>
+<body>
+  <h2>Driver — Share Location</h2>
+
+  <!-- Driver Info -->
+  <div id="driver-info" class="card">
+    <h3>Driver Information</h3>
+    <p><strong>Name:</strong> John Doe</p>
+    <p><strong>Bus Number:</strong> MH-12 AB 3456</p>
+    <p><strong>Route:</strong> Route 5 – City Center ↔ Kasara</p>
+  </div>
+
+  <!-- Controls -->
+  <div>
+    <button id="startBtn">Start Sharing (ask permission)</button>
+    <button id="stopBtn" disabled>Stop Sharing</button>
+  </div>
+
+  <!-- Status Panels -->
+  <div id="status">Status: <span id="perm">unknown</span></div>
+  <div id="info">Last sent: <span id="last">none</span></div>
+  <div id="acc">Accuracy: <span id="accuracy">—</span></div>
+  <div id="server-status" class="card">
+    <h3>Server Status</h3>
+    <p id="serverState">Checking...</p>
+  </div>
+
+  <!-- Live Map -->
+  <div id="map" class="card">
+    <h3>Live Location</h3>
+    <div id="mapContainer"></div>
+    <button id="recenterBtn">Recenter Map</button>
+  </div>
+
+  <!-- Route Info -->
+  <div id="route-info" class="card">
+    <h3>Route Information</h3>
+    <p>This bus follows Route 5: City Center → Thane → Kalyan → Kasara</p>
+  </div>
+
+  <!-- Logs -->
+  <div id="log" class="card">
+    <h3>Location Logs</h3>
+    <ul id="logList"></ul>
+  </div>
+
+  <!-- Instructions -->
+  <div id="instructions" class="card">
+    <h3>Instructions</h3>
+    <ul>
+      <li>Ensure GPS is enabled on your device.</li>
+      <li>Keep the device connected to the internet.</li>
+      <li>Do not operate the device while driving.</li>
+      <li>If accuracy is poor, step outside briefly for a better GPS signal.</li>
+    </ul>
+  </div>
+
+  <!-- Hints -->
+  <div id="hint"></div>
+
+  <!-- Script -->
+  <script>
+    const serverUrl = "INSERT_URL_HERE"; // replace with backend server
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const permEl = document.getElementById('perm');
+    const lastEl = document.getElementById('last');
+    const accEl = document.getElementById('accuracy');
+    const hintEl = document.getElementById('hint');
+    const logList = document.getElementById('logList');
+    const serverState = document.getElementById('serverState');
+    const serverStatusBox = document.getElementById('server-status');
+    const recenterBtn = document.getElementById('recenterBtn');
+
+    let watchId = null;
+    let map, marker, routeLine;
+    let firstFix = true;
+
+    // Permission check
+    function checkPermission() {
+      if (!navigator.permissions) {
+        permEl.textContent = 'Permissions API not available';
+        return;
+      }
+      navigator.permissions.query({ name: 'geolocation' }).then(result => {
+        permEl.textContent = result.state;
+        result.onchange = () => permEl.textContent = result.state;
+      }).catch(() => {
+        permEl.textContent = 'unknown';
+      });
+    }
+
+    // Server connectivity check
+    async function checkServer() {
+      try {
+        const res = await fetch(serverUrl + "/ping", { method: "GET" });
+        if (res.ok) {
+          serverState.textContent = "Online";
+          serverStatusBox.classList.add("online");
+          serverStatusBox.classList.remove("offline");
+        } else {
+          throw new Error("Bad response");
+        }
+      } catch (e) {
+        serverState.textContent = "Offline";
+        serverStatusBox.classList.add("offline");
+        serverStatusBox.classList.remove("online");
+      }
+    }
+
+    // Add entry to log
+    function addLogEntry(text) {
+      const li = document.createElement("li");
+      li.textContent = text;
+      logList.prepend(li); // newest first
+      if (logList.children.length > 20) {
+        logList.removeChild(logList.lastChild);
+      }
+    }
+
+    // Initialize map
+    function initMap() {
+      map = L.map('mapContainer').setView([20.5937, 78.9629], 5); // India default
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(map);
+
+      // Example route coordinates (replace with real route)
+      const routeCoords = [
+        [19.0760, 72.8777], // Mumbai CSMT
+        [19.2183, 72.9781], // Thane
+        [19.2813, 73.0483], // Kalyan
+        [19.3919, 73.3102]  // Kasara
+      ];
+
+      routeLine = L.polyline(routeCoords, {
+        color: "blue",
+        weight: 4,
+        opacity: 0.7,
+        dashArray: "6, 6"
+      }).addTo(map);
+
+      map.fitBounds(routeLine.getBounds());
+    }
+    initMap();
+
+    // Send location
+    function sendLocation(position) {
+      const payload = {
+        lat: position.coords.latitude,
+        lng: position.coords.longitude,
+        accuracy: position.coords.accuracy,
+        timestamp: position.timestamp
+      };
+
+      const timeStr = new Date(payload.timestamp).toLocaleTimeString();
+      lastEl.textContent = timeStr;
+      accEl.textContent = payload.accuracy + ' m';
+      addLogEntry(`[${timeStr}] Lat: ${payload.lat.toFixed(5)}, Lng: ${payload.lng.toFixed(5)}, Acc: ${payload.accuracy} m`);
+
+      // Accuracy hints
+      if (payload.accuracy > 200) {
+        hintEl.innerHTML = '<span class="bad">Low accuracy (>200 m): likely IP/Wi-Fi based. Enable GPS / high-accuracy mode.</span>';
+      } else if (payload.accuracy > 50) {
+        hintEl.innerHTML = '<span class="ok">Moderate accuracy (' + payload.accuracy + ' m). May be mixed sources.</span>';
+      } else {
+        hintEl.innerHTML = '<span class="ok">Good accuracy (' + payload.accuracy + ' m) — likely GPS.</span>';
+      }
+
+      // Update map
+      const latlng = [payload.lat, payload.lng];
+      if (!marker) {
+        marker = L.marker(latlng).addTo(map).bindPopup("You are here").openPopup();
+        if (firstFix) {
+          map.setView(latlng, 15);
+          firstFix = false;
+        }
+      } else {
+        marker.setLatLng(latlng);
+        if (firstFix) {
+          map.setView(latlng, 15);
+          firstFix = false;
+        }
+      }
+
+      // send to server
+      fetch(serverUrl + '/location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lat: payload.lat, lng: payload.lng })
+      }).then(() => {
+        console.log('Location sent', payload);
+      }).catch(err => {
+        console.error('Send error', err);
+        addLogEntry("⚠️ Send failed: " + err.message);
+      });
+    }
+
+    // Error handling
+    function handleError(err) {
+      console.log('Geolocation error', err);
+      if (err.code === 1) {
+        hintEl.innerHTML = '<span class="bad">Permission denied. Allow location in your browser settings for this site.</span>';
+      } else if (err.code === 2) {
+        hintEl.innerHTML = '<span class="bad">Position unavailable. Try enabling GPS / restart location services.</span>';
+      } else if (err.code === 3) {
+        hintEl.innerHTML = '<span class="bad">Timeout. Try increasing timeout or ensure GPS is enabled.</span>';
+      } else {
+        hintEl.innerHTML = '<span class="bad">Unknown error: ' + err.message + '</span>';
+      }
+    }
+
+    // Start / Stop
+    function startSharing() {
+      if (!navigator.geolocation) {
+        hintEl.innerHTML = '<span class="bad">Geolocation not supported by this browser.</span>';
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(pos => {
+        sendLocation(pos);
+        if (watchId === null) {
+          watchId = navigator.geolocation.watchPosition(sendLocation, handleError, {
+            enableHighAccuracy: true,
+            maximumAge: 0,
+            timeout: 10000
+          });
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        }
+      }, handleError, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+    }
+
+    function stopSharing() {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        hintEl.textContent = 'Stopped sharing.';
+      }
+    }
+
+    // Recenter map
+    recenterBtn.addEventListener("click", () => {
+      if (marker) {
+        map.setView(marker.getLatLng(), 15);
+      }
+    });
+
+    startBtn.addEventListener('click', () => {
+      checkPermission();
+      startSharing();
+    });
+    stopBtn.addEventListener('click', stopSharing);
+
+    // Regular checks
+    setInterval(checkPermission, 5000);
+    setInterval(checkServer, 10000);
+    checkPermission();
+    checkServer();
+  </script>
+</body>
+</html>
